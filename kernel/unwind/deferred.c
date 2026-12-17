@@ -166,6 +166,11 @@ static void process_unwind_deferred(struct task_struct *task)
 	trace.nr = 0;
 	trace.entries = NULL;
 
+	/*
+	 * The return value is intentionally ignored: on failure trace.nr is
+	 * left at 0 (or stays 0), and callbacks are still invoked with an
+	 * empty trace.
+	 */
 	unwind_user_faultable(&trace);
 
 	if (info->cache)
@@ -178,8 +183,12 @@ static void process_unwind_deferred(struct task_struct *task)
 				 srcu_read_lock_held(&unwind_srcu)) {
 		if (test_bit(work->bit, &bits)) {
 			work->func(work, &trace, cookie);
+			/*
+			 * Must be atomic: unwind_deferred_cancel() may clear
+			 * bits in this word concurrently from another CPU.
+			 */
 			if (info->cache)
-				info->cache->unwind_completed |= BIT(work->bit);
+				set_bit(work->bit, &info->cache->unwind_completed);
 		}
 	}
 }
@@ -191,7 +200,7 @@ static void unwind_deferred_task_work(struct callback_head *head)
 
 void unwind_deferred_task_exit(struct task_struct *task)
 {
-	struct unwind_task_info *info = &current->unwind_info;
+	struct unwind_task_info *info = &task->unwind_info;
 
 	if (!unwind_pending(info))
 		return;
@@ -232,6 +241,7 @@ int unwind_deferred_request(struct unwind_work *work, u64 *cookie)
 	int twa_mode = TWA_RESUME;
 	unsigned long old, bits;
 	unsigned long bit;
+	int bit_nr;
 	int ret;
 
 	*cookie = 0;
@@ -251,13 +261,16 @@ int unwind_deferred_request(struct unwind_work *work, u64 *cookie)
 		twa_mode = TWA_NMI_CURRENT;
 	}
 
-	/* Do not allow cancelled works to request again */
-	bit = READ_ONCE(work->bit);
-	if (WARN_ON_ONCE(bit < 0))
+	/*
+	 * Do not allow cancelled works to request again. The bit number must
+	 * be read into a signed variable: a cancelled work has bit == -1.
+	 */
+	bit_nr = READ_ONCE(work->bit);
+	if (WARN_ON_ONCE(bit_nr < 0))
 		return -EINVAL;
 
 	/* Only need the mask now */
-	bit = BIT(bit);
+	bit = BIT(bit_nr);
 
 	guard(irqsave)();
 
@@ -271,7 +284,7 @@ int unwind_deferred_request(struct unwind_work *work, u64 *cookie)
 
 	/*
 	 * This work's bit hasn't been set yet. Now set it with the PENDING
-	 * bit and fetch the current value of unwind_mask. If ether the
+	 * bit and fetch the current value of unwind_mask. If either the
 	 * work's bit or PENDING was already set, then this is already queued
 	 * to have a callback.
 	 */
@@ -283,7 +296,8 @@ int unwind_deferred_request(struct unwind_work *work, u64 *cookie)
 		 * have also set pending and queued a callback.
 		 */
 		WARN_ON_ONCE(!(old & UNWIND_PENDING));
-		return old & bit;
+		/* Return exactly 0 or 1, not the raw mask value */
+		return !!(old & bit);
 	}
 
 	/* The work has been claimed, now schedule it. */
@@ -303,17 +317,22 @@ void unwind_deferred_cancel(struct unwind_work *work)
 	if (!work)
 		return;
 
+	guard(mutex)(&callback_mutex);
+
 	bit = work->bit;
+
+	/* Already cancelled (or never initialized successfully) */
+	if (bit < 0)
+		return;
 
 	/* No work should be using a reserved bit */
 	if (WARN_ON_ONCE(BIT(bit) & RESERVED_BITS))
 		return;
 
-	guard(mutex)(&callback_mutex);
 	list_del_rcu(&work->list);
 
 	/* Do not allow any more requests and prevent callbacks */
-	work->bit = -1;
+	WRITE_ONCE(work->bit, -1);
 
 	__clear_bit(bit, &unwind_mask);
 
@@ -342,8 +361,9 @@ int unwind_deferred_init(struct unwind_work *work, unwind_callback_t func)
 	work->bit = ffz(unwind_mask);
 	__set_bit(work->bit, &unwind_mask);
 
-	list_add_rcu(&work->list, &callbacks);
+	/* Fully initialize the work before publishing it to SRCU readers */
 	work->func = func;
+	list_add_rcu(&work->list, &callbacks);
 	return 0;
 }
 
@@ -360,6 +380,6 @@ void unwind_task_free(struct task_struct *task)
 {
 	struct unwind_task_info *info = &task->unwind_info;
 
-	kfree(info->cache);
 	task_work_cancel(task, &info->work);
+	kfree(info->cache);
 }
